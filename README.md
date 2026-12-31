@@ -136,15 +136,43 @@ journalctl -u pixelabs-deploy -n 20              # see what it did
   strips it again.
 - `POST /audio/trim`, `POST /audio/speed`, `POST /audio/join` — ffmpeg (MP3).
 - `POST /video/gif` — video to GIF (ffmpeg).
+- `GET /asr/languages` — lists supported Telegram TinyASR language codes,
+  model pack filenames, download sizes, and server limits.
+- `POST /asr/transcribe` — form: `file` (audio/video), `language` (single code
+  from `/asr/languages`). Fetches the ~34 MB model pack on demand from GitHub
+  into `TINYASR_CACHE_DIR` (single-flight dedup), converts audio with `ffmpeg`
+  to **16 kHz mono float32 PCM clamped to `[-1, 1]`**, runs transcription via
+  `libtinyasr.so`, deletes uploaded/decoded audio immediately, keeps at most
+  one model in RAM at a time, and removes idle `/tmp` model files after
+  `TINYASR_IDLE_TIMEOUT_SECS`.
 
-Limits: 50 MB per file, 20 files per request, **150 MB in total per request**.
+## Environment Variables
+
+All optional — sensible defaults are built into the container:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins (e.g. `https://tools.pixelabs.in`). |
+| `TINYASR_IDLE_TIMEOUT_SECS` | `600` | Unload model from RAM and delete temp files in `TINYASR_CACHE_DIR` after idle seconds. |
+| `TINYASR_CLEANUP_INTERVAL_SECS` | `60` | How often the background idle cleanup check runs. |
+| `TINYASR_CACHE_DIR` | `/tmp/pixelabs-tinyasr` | Temporary directory for on-demand downloaded models. |
+| `TINYASR_MODEL_BASE_URL` | Pinned `dkaraush/tinyasr` raw GitHub URL | Override base URL (e.g. your own GitHub Release mirror). |
+| `TINYASR_DOWNLOAD_TIMEOUT_SECS` | `120` | HTTP timeout for fetching a model pack. |
+| `TINYASR_MAX_AUDIO_BYTES` | `26214400` | Max upload size for `/asr/transcribe` (25 MB). |
+| `TINYASR_MAX_AUDIO_SECS` | `900` | Max decoded audio duration (15 min). |
+| `TINYASR_INFERENCE_TIMEOUT_SECS` | `180` | Timeout for ffmpeg decode and transcription. |
+| `TINYASR_THREADS` | `2` | Worker threads inside TinyASR. |
+| `TINYASR_BEAM` | `4` | Full-context beam width (`1` = greedy/faster, `4` = default accuracy). |
+| `TINYASR_USE_PARA` | `1` | Download optional 700 KB `tinypar` paragraph splitter (`0` to disable). |
+| `TINYASR_LIB_PATH` | `/usr/local/lib/libtinyasr.so` | Path to compiled `libtinyasr.so`. |
+
+On the VM, `scripts/pull-deploy.sh` automatically passes `/etc/pixelabs-api.env` to `docker run --env-file` if that file exists.
+
+Limits: 50 MB per file (25 MB for `/asr/transcribe`), 20 files per request, **150 MB in total per request**.
 `/compress` (PDF) is the exception: it streams the upload to disk and the result
 back, never holding the file in memory, so it accepts up to **90 MB** per PDF.
 Files are processed in memory or in temporary directories that are deleted
 immediately — nothing is stored or logged.
-
-The server answers 503 beyond `--limit-concurrency 2` rather than piling
-simultaneous heavy jobs into memory.
 
 ## Privacy
 
