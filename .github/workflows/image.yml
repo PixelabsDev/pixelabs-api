@@ -18,6 +18,8 @@ on:
     paths:
       - "Dockerfile"
       - "app.py"
+      - "asr.py"
+      - "asr_languages.json"
       - "requirements*.txt"
       - ".github/workflows/image.yml"
   workflow_dispatch: {}

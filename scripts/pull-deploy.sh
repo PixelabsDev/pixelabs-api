@@ -76,8 +76,13 @@ else
   docker build -t pixelabs-api .
 fi
 docker rm -f api >/dev/null 2>&1 || true
+ENV_ARGS=()
+if [ -f /etc/pixelabs-api.env ]; then
+  ENV_ARGS=(--env-file /etc/pixelabs-api.env)
+fi
 docker run -d --name api --restart=always \
-  -p 127.0.0.1:10000:10000 -e PORT=10000 -e GIT_SHA="$REMOTE" pixelabs-api >/dev/null
+  -p 127.0.0.1:10000:10000 -e PORT=10000 -e GIT_SHA="$REMOTE" \
+  "${ENV_ARGS[@]}" pixelabs-api >/dev/null
 
 # NOTE: deliberately no `docker image prune` here. Pruning dangling images
 # also throws away the build cache, so the next `docker build` redoes the

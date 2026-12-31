@@ -7,7 +7,9 @@ import subprocess
 import tempfile
 import time
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +25,8 @@ except Exception:
 
 from pypdf import PdfReader, PdfWriter
 
+from asr import asr_manager
+
 STARTED_AT = time.time()  # lets /health show how long this build has been up
 
 MAX_BYTES = 50 * 1024 * 1024  # 50 MB per file
@@ -33,12 +37,12 @@ MAX_FILES = 20
 # Cloudflare's 100 MB request-body cap.
 MAX_PDF_BYTES = 90 * 1024 * 1024  # 90 MB, PDF compression only
 
-# This box has ~0.9 GiB of RAM. A PDF through Ghostscript, a large image
-# through PIL, or an ffmpeg run can each take a sizeable bite of it, and two
-# at once is how you get an OOM kill — which takes the API down for everyone.
-# So every memory-hungry route holds this one slot: heavy jobs run one at a
-# time. Light routes (/health, /) never touch it, so they always answer, no
-# matter how busy the box is.
+# This box has ~0.9–2 GiB of RAM. A PDF through Ghostscript, a large image
+# through PIL, an ffmpeg run, or a TinyASR transcription can each take a
+# sizeable bite of it, and two at once is how you get an OOM kill — which
+# takes the API down for everyone. So every memory-hungry route holds this
+# one slot: heavy jobs run one at a time. Light routes (/health, /,
+# /asr/languages) never touch it, so they always answer.
 HEAVY = asyncio.Semaphore(1)
 
 
@@ -53,12 +57,30 @@ TIMEOUT_SECS = 120
 PDF_LEVELS = {"high": "/printer", "medium": "/ebook", "low": "/screen"}
 IMG_QUALITY = {"high": 85, "medium": 72, "low": 55}
 
-app = FastAPI(title="PixelAbs Tools API")
+
+def _parse_cors_origins() -> list[str]:
+    raw = os.environ.get("CORS_ORIGINS", "*").strip()
+    if not raw or raw == "*":
+        return ["*"]
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    return origins or ["*"]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    asr_manager.start_background_cleanup()
+    try:
+        yield
+    finally:
+        await asr_manager.stop_background_cleanup()
+
+
+app = FastAPI(title="PixelAbs Tools API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # stateless, no cookies/credentials involved
-    allow_methods=["GET", "POST"],
+    allow_origins=_parse_cors_origins(),  # configurable via CORS_ORIGINS env var
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
     expose_headers=[
         "X-Original-Size", "X-Result-Size", "X-Kept",
@@ -93,10 +115,12 @@ def health():
     Stays 200 while the process is serving (the uptime monitor and the
     deploy workflow depend on that), but names every dependency so a
     broken image is visible without opening a shell."""
+    asr_info = asr_manager.health()
     deps = {
         "ghostscript": bool(shutil.which(GS_BIN)),
         "ffmpeg": bool(shutil.which(FFMPEG)),
         "heic": HEIC_OK,
+        "tinyasr": asr_info["available"],
     }
     return {
         "ok": True,
@@ -108,6 +132,7 @@ def health():
         # deploy just happened; a huge one means it has been running for ages.
         "uptime_s": int(time.time() - STARTED_AT),
         "deps": deps,
+        "asr": asr_info,
         "degraded": not all(deps.values()),
     }
 
@@ -1003,3 +1028,61 @@ async def video_gif(
         )
     finally:
         os.unlink(path)
+
+
+# ---------------- Speech to Text (Telegram TinyASR) ----------------
+
+ASR_ALLOWED_EXT = AUDIO_EXT | VIDEO_EXT | {".bin"}
+
+
+@app.get("/asr/languages")
+def asr_languages():
+    """Return the supported TinyASR languages, model pack sizes, and server limits."""
+    return asr_manager.list_languages()
+
+
+@app.post("/asr/transcribe", dependencies=[Depends(heavy_slot)])
+async def asr_transcribe(
+    file: UploadFile = File(...),
+    language: str = Form("en"),
+):
+    """Transcribe an uploaded audio/video file on demand with Telegram TinyASR.
+
+    - Streams the upload straight to a per-request temp dir (enforces
+      TINYASR_MAX_AUDIO_BYTES, default 25 MB).
+    - Fetches the requested ~34 MB language pack on demand from GitHub into
+      TINYASR_CACHE_DIR (single-flight dedup across concurrent requests).
+    - Keeps at most one model loaded in RAM at a time.
+    - Deletes the uploaded audio file and decoded PCM immediately in finally:.
+    - Model temp files are auto-deleted after TINYASR_IDLE_TIMEOUT_SECS.
+    """
+    asr_manager.resolve_language(language)
+
+    ext = os.path.splitext((file.filename or "").lower())[1]
+    if ext and ext not in ASR_ALLOWED_EXT:
+        raise HTTPException(400, f"unsupported audio/video type '{ext}'")
+    safe_ext = ext if ext in ASR_ALLOWED_EXT else ".bin"
+
+    tmpdir = tempfile.mkdtemp(prefix="pat_asr_")
+    src_path = Path(tmpdir) / f"input{safe_ext}"
+    max_bytes = asr_manager.max_audio_bytes
+    total_written = 0
+    try:
+        with open(src_path, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    mb = max(1, max_bytes // (1024 * 1024))
+                    raise HTTPException(413, f"audio file too large (max {mb} MB)")
+                out.write(chunk)
+
+        if total_written == 0:
+            raise HTTPException(400, "empty audio file")
+
+        return await asr_manager.transcribe_file(src_path, language)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
